@@ -105,7 +105,7 @@ class pollution:
 
         # Calculate dispersion coefficients
         sigma_y = 1.36 * np.abs(x_rot)**0.82
-        sigma_z = 0.275 * np.abs(x_rot)**0.69
+        sigma_z = 0.055 * np.abs(x_rot)**0.69
 
         # Calculate concentration
         coeff = self.Q / (2 * np.pi * self.u * sigma_y * sigma_z)
@@ -115,11 +115,11 @@ class pollution:
 
 
         # Set concentration to 0 for opposite direction of wind
-        concentration = np.where(x_rot >= 0, coeff * exp_y * exp_z, 0)
+        concentration = 2*np.where(x_rot >= 0, coeff * exp_y * exp_z, 0)
         
         return concentration
 
-    def display2D(self, size=1000, resolution=100):
+    def display2D(self, size=20000, resolution=100):
         """
         2D representation of pollution concentration with continuous color gradient at z = 0.
     
@@ -285,7 +285,7 @@ class pollution:
             Normalized concentration value at the given point (0-1 range)
         """
         x, y = position
-        z = 0  # Set z-coordinate to 0 for 2D calculation
+        z = 20  # Set z-coordinate to 0 for 2D calculation
 
         # Rotate coordinates based on wind direction
         x_rot = x * np.cos(self.v) + y * np.sin(self.v)
@@ -305,7 +305,7 @@ class pollution:
         exp_z = np.exp(-(z - He)**2 / (2 * sigma_z**2)) + np.exp(-(z + He)**2 / (2 * sigma_z**2))
 
         # Set concentration to 0 for opposite direction of wind
-        concentration = np.where(x_rot >= 0, coeff * exp_y * exp_z, 0)
+        concentration = 2*np.where(x_rot >= 0, coeff * exp_y * exp_z, 0)
         
         # Normalize concentration to 0-1 range
         max_concentration = self.Q / (2 * np.pi * self.u * sigma_y * sigma_z)

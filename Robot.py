@@ -13,10 +13,14 @@ class robot:
         self.destination = None
         self.path = []
         self.neighbors = []
+        self.pca_center = np.array([x, y], dtype=float)
+        self.pca_covariance = np.zeros((2, 2), dtype=float)
+        self.pca_q = np.array([1.0, 0.0], dtype=float)
+        self.pca_n = np.array([0.0, 1.0], dtype=float)
 
     def build_group(self, group_size):
         gp=group(group_size)
-        distance = 30  # Fixed distance between neighbors
+        distance = 50  # Fixed distance between neighbors
         
         
         for i in range(group_size):
@@ -140,7 +144,7 @@ class robot:
             2D parallel velocity vector
         """
         kp = 1  # Constant for parallel velocity calculation
-        a0 = 20.0  # Desired inter-agent distance
+        a0 = 200.0  # Desired inter-agent distance
 
         r_i = self.position[0:2]  # Current vehicle position
         q = vehicles.current_baseline
@@ -171,23 +175,37 @@ class robot:
             2D perpendicular velocity vector along the SUSD direction
         """
         q = vehicles.current_baseline
-        k = 20.0  # Attraction constant
-        C = 5  # Constant offset
+        v_min = 50.0  # m/s
+        v_max = 100.0  # m/s
 
-        y_r_i = pollution.calculate_concentration(self.position)  # Concentration measurement for current vehicle
-        print(f"Robot: {self.id} Concentration measurement for current vehicle: {y_r_i}")
+        y_r_i = float(np.asarray(pollution.calculate_concentration(self.position)))  # Concentration for current vehicle
         
 
         # Calculate the unit vecotr n (n is perpendicular to q)
         n = np.array([-q[1], q[0]])
         n_unit = n / np.linalg.norm(n)
 
-        # Calculate the perpendicular velocity magnitude
-        y_min = 0.2e-5
-        y_max = 1.1e-5
-        y_normalized = (y_r_i - y_min) / (y_max - y_min)
-        y_normalized = y_normalized ** 3  # Squaring to increase the effect at higher concentrations
-        v_perp_mag = k * (1 - y_normalized) / (y_normalized + 0.1) + C
+        # Calculate the perpendicular velocity magnitude.
+        # Use adaptive normalization so tiny concentration differences spread
+        # over a wider speed interval in each frame.
+        concentrations = np.array(
+            [float(np.asarray(pollution.calculate_concentration(agent.position))) for agent in vehicles.group],
+            dtype=float,
+        )
+        conc_min = float(np.min(concentrations))
+        conc_max = float(np.max(concentrations))
+        conc_span = conc_max - conc_min
+
+        if conc_span > 1e-12:
+            y_normalized = np.clip((y_r_i - conc_min) / conc_span, 0.0, 1.0)
+        else:
+            y_min = 0.2e-5
+            y_max = 2.5e-5
+            y_normalized = np.clip((y_r_i - y_min) / (y_max - y_min), 0.0, 1.0)
+
+        sensitivity = 14.0
+        speed_weight = 1.0 / (1.0 + np.exp(sensitivity * (y_normalized - 0.5)))
+        v_perp_mag = v_min + (v_max - v_min) * speed_weight
         
         # Calculate the projection of v_perp onto n
         v_perp_n = np.multiply(v_perp_mag, n_unit)
@@ -200,42 +218,123 @@ class group:
         self.group = []
         self.velocity = []
         self.current_baseline = [-1,0]
+        self.pca_tau = 1e-4
+        self.pca_consensus_gain = 0.25
+        self.baseline_gain = 0.2
+        self.rotation_ccw_90 = np.array([[0.0, -1.0], [1.0, 0.0]], dtype=float)
+
+    @staticmethod
+    def _unit(vec, fallback=None):
+        vec = np.array(vec, dtype=float)
+        vec_norm = np.linalg.norm(vec)
+        if vec_norm > 0:
+            return vec / vec_norm
+
+        if fallback is not None:
+            fallback = np.array(fallback, dtype=float)
+            fallback_norm = np.linalg.norm(fallback)
+            if fallback_norm > 0:
+                return fallback / fallback_norm
+
+        return np.array([1.0, 0.0], dtype=float)
 
     def calculate_baseline(self):
-        # Calculate the common virtual baseline for the group
-        q_prev = np.array(self.current_baseline)
-        q_sum = np.zeros(2)
-        for i in self.group:
-            q_i = np.zeros(2)
-            for neighbor in i.neighbors:
-                    q0_ij = np.array(neighbor.position[:2]) - np.array(i.position[:2])  # Changed 'agent' to 'i'
-                    q0_ij = q0_ij.astype(float)  # Ensure q0_ij is float
-                    
-                    # Determine qi,j based on the dot product with previous baseline
-                    if np.dot(q0_ij, q_prev) >= 0:
-                        q_ij = q0_ij
-                    else:
-                        q_ij = -q0_ij
-                    
-                    q_i += q_ij
+        # PCA baseline update using Eq. (3) plus consensus for convergence.
+        q_prev = self._unit(self.current_baseline)
 
-            # Normalize q_i
-            if np.linalg.norm(q_i) > 0:
-                q_i /= np.linalg.norm(q_i)
-            
-            q_sum += q_i
-        
-        # Normalize q_sum to get the new baseline unit vector
-        if np.linalg.norm(q_sum) > 0:
-            self.current_baseline = q_sum / np.linalg.norm(q_sum)
-        else:
-            # If q_sum is zero, keep the previous baseline
-            self.current_baseline = q_prev
-            
+        for agent in self.group:
+            C_i, q_i, n_i, r_c_i = self.local_pca(agent, q_prev)
+            agent.pca_covariance = C_i
+            agent.pca_q = q_i
+            agent.pca_n = n_i
+            agent.pca_center = r_c_i
+
+        # Local neighbor consensus: drives all agent PCA directions to align.
+        consensused_q = {}
+        for agent in self.group:
+            q_ref = self._unit(agent.pca_q, fallback=q_prev)
+            q_accum = q_ref.copy()
+            count = 1
+
+            for neighbor in agent.neighbors:
+                q_neighbor = self._unit(neighbor.pca_q, fallback=q_ref)
+                if np.dot(q_neighbor, q_ref) < 0:
+                    q_neighbor = -q_neighbor
+                q_accum += q_neighbor
+                count += 1
+
+            q_mean = self._unit(q_accum / count, fallback=q_ref)
+            q_new = self._unit(
+                (1.0 - self.pca_consensus_gain) * q_ref + self.pca_consensus_gain * q_mean,
+                fallback=q_ref,
+            )
+
+            if np.dot(q_new, q_prev) < 0:
+                q_new = -q_new
+            consensused_q[agent] = q_new
+
+        q_sum = np.zeros(2, dtype=float)
+        for agent, q_new in consensused_q.items():
+            agent.pca_q = q_new
+            agent.pca_n = self.rotation_ccw_90 @ q_new
+            q_sum += q_new
+
+        q_target = self._unit(q_sum, fallback=q_prev)
+        self.current_baseline = self._unit(
+            (1.0 - self.baseline_gain) * q_prev + self.baseline_gain * q_target,
+            fallback=q_prev,
+        )
+
         self.update_neighbors()
-    
-        
         return self.current_baseline
+
+    def local_pca(self, agent, q_reference):
+        """
+        Compute local covariance using only pairwise relative direction and
+        relative distance between agents in H_i = N_i U {i}:
+
+        relative_direction = (r1 - r2) / ||r1 - r2||
+        relative_distance = ||r1 - r2||
+
+        C_i is accumulated from (relative_distance^2) * (relative_direction relative_direction^T).
+
+        d q_hat_i / d tau = (I - q_hat_i q_hat_i^T) C_i(t) q_hat_i
+        n_hat_i = R q_hat_i
+        """
+        H_i = [agent] + list(agent.neighbors)
+        C_i = np.zeros((2, 2), dtype=float)
+        pair_count = 0
+
+        for a in range(len(H_i)):
+            r_a = np.array(H_i[a].position[:2], dtype=float)
+            for b in range(a + 1, len(H_i)):
+                r_b = np.array(H_i[b].position[:2], dtype=float)
+                relative_vector = r_a - r_b
+                relative_distance = np.linalg.norm(relative_vector)
+                if relative_distance == 0:
+                    continue
+
+                relative_direction = relative_vector / relative_distance
+                C_i += (relative_distance ** 2) * np.outer(relative_direction, relative_direction)
+                pair_count += 1
+
+        if pair_count > 0:
+            C_i /= pair_count
+        r_c_i = np.array(agent.position[:2], dtype=float)
+
+        q_hat = self._unit(agent.pca_q, fallback=q_reference)
+        projection = np.eye(2, dtype=float) - np.outer(q_hat, q_hat)
+        dq_dtau = projection @ C_i @ q_hat
+
+        # Discrete Oja update initialized from previous step q_i(t-dt).
+        q_i = self._unit(q_hat + self.pca_tau * dq_dtau, fallback=q_hat)
+
+        if np.dot(q_i, q_reference) < 0:
+            q_i = -q_i
+
+        n_i = self.rotation_ccw_90 @ q_i
+
+        return C_i, q_i, n_i, r_c_i
 
     def update_neighbors(self):
         # Get the current baseline vector
